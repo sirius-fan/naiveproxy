@@ -385,8 +385,11 @@ int main(int argc, char* argv[]) {
   //   content/app/content_main_runner_impl.cc: Run()
   base::FeatureList::InitInstance(
       "PartitionConnectionsByNetworkIsolationKey,"
+#if !BUILDFLAG(IS_WIN)
+      // UDPSocketWin::ReadMultiple() is unimplemented. Use single-packet reads.
       "QuicUseReadMultiple,"
       "EnableUdpGro,"
+#endif
       "IgnoreQuicCryptoConfigMemoryPressure",
       std::string());
 

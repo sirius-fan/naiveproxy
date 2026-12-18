@@ -22,10 +22,12 @@ namespace net {
 
 class ClientSocketHandle;
 class DrainableIOBuffer;
+class GrowableIOBuffer;
 class HttpNetworkSession;
 class IOBuffer;
 class NetLogWithSource;
 class ProxyInfo;
+class Socks5ServerSocket;
 class StreamSocket;
 struct NetworkTrafficAnnotationTag;
 struct SSLConfig;
@@ -66,6 +68,9 @@ class NaiveConnection {
     STATE_CONNECT_CLIENT_COMPLETE,
     STATE_CONNECT_SERVER,
     STATE_CONNECT_SERVER_COMPLETE,
+    STATE_READ_UDP_PREFACE,
+    STATE_READ_UDP_PREFACE_COMPLETE,
+    STATE_REPLY_UDP_COMPLETE,
     STATE_NONE,
   };
 
@@ -84,6 +89,11 @@ class NaiveConnection {
   int DoConnectClientComplete(int result);
   int DoConnectServer();
   int DoConnectServerComplete(int result);
+  int DoReadUdpPreface();
+  int DoReadUdpPrefaceComplete(int result);
+  int ReplyUdpAssociate(int result);
+  int DoReplyUdpComplete(int result);
+  void OnUdpControlClosed(int result);
   void Pull(Direction from, Direction to);
   void Push(Direction from, Direction to, int size);
   void Disconnect(Direction side);
@@ -113,6 +123,9 @@ class NaiveConnection {
 
   std::unique_ptr<StreamSocket> client_socket_;
   std::unique_ptr<ClientSocketHandle> server_socket_handle_;
+  // Owned by client_socket_, set only for an accepted UDP ASSOCIATE.
+  Socks5ServerSocket* udp_client_ = nullptr;
+  scoped_refptr<GrowableIOBuffer> udp_preface_;
 
   std::unique_ptr<NaivePaddingSocket> sockets_[kNumDirections];
   scoped_refptr<IOBuffer> read_buffers_[kNumDirections];

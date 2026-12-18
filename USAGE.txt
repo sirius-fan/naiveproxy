@@ -38,6 +38,10 @@ Options:
     Can be specified multiple times to listen on multiple ports.
     Default proto, addr, port: socks, 0.0.0.0, 1080.
 
+    SOCKS5 listeners support UDP ASSOCIATE with HTTPS or QUIC proxy hops
+    and a UDP-capable forwardproxy plugin at the last hop. Keep the SOCKS
+    TCP control connection open while sending or receiving datagrams.
+
     Note: redir requires specific iptables rules and uses no authentication.
 
       (Redirecting locally originated traffic)

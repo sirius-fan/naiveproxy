@@ -81,6 +81,39 @@ Run `./naive` with the following `config.json` to get a SOCKS5 proxy at local po
 
 Or `quic://user:pass@example.com`, if it works better. See also [parameter usage](https://github.com/klzgrad/naiveproxy/blob/master/USAGE.txt) and [performance tuning](https://github.com/klzgrad/naiveproxy/wiki/Performance-Tuning).
 
+### SOCKS5 UDP
+
+Applications can issue SOCKS5 `UDP ASSOCIATE` on the same listener. Build both this
+client and the matching UDP-capable forwardproxy plugin from their local sources.
+The plugin's Quick start lists its required Caddy version and patches. With the
+configuration above, UDP packets travel over the Chromium TLS and HTTP/2
+connection to Caddy.
+Set `proxy` to `quic://user:pass@example.com:443` for HTTP/3 and allow UDP on
+Caddy's HTTPS port. The server also needs outbound UDP access to the destination.
+The application must keep its SOCKS control connection open.
+
+The association opens a CONNECT stream to the reserved authority
+`naive-udp.invalid:443`. Inside the negotiated Naïve padding, the server sends
+the four ASCII bytes `NUD1`. Each direction then carries a two-byte big-endian
+length followed by one complete RFC 1928 UDP packet. The client reports success
+after checking the greeting. IPv4, IPv6 and domain destinations are supported.
+Caddy resolves domain names and applies its existing `ports` and `acl` rules to
+each destination. SOCKS fragments are dropped. UDP requires HTTPS or QUIC on
+every proxy hop and direct UDP egress from the final plugin.
+
+Both modes reuse the TCP proxy's Chromium handshake, connection pool and padding.
+HTTP/3 currently carries these packets on one reliable stream per association.
+Packet loss can delay later packets on that stream. Native QUIC DATAGRAM would
+require a different transport on both ends. Packet sizes, traffic timing and the
+server address remain observable to a network monitor.
+
+On Linux, run the interoperability and failure-path tests with the local binaries.
+
+```sh
+python3 tests/udp.py --naive src/out/Release/naive --caddy /path/to/caddy
+go test ./tests/udp_handshake_test.go -args -naive="$PWD/src/out/Release/naive"
+```
+
 ## Third-party integration
 
 * [v2rayN](https://github.com/2dust/v2rayN), GUI client

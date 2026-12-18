@@ -10,6 +10,7 @@
 #include "net/tools/naive/naive_connection.h"
 
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -50,6 +51,9 @@ namespace net {
 
 namespace {
 constexpr int kBufferSize = 64 * 1024;
+// The plugin intercepts this reserved CONNECT authority before DNS or dialing.
+constexpr char kUdpTunnelHost[] = "naive-udp.invalid";
+constexpr std::string_view kUdpTunnelPreface = "NUD1";
 }  // namespace
 
 NaiveConnection::NaiveConnection(
@@ -121,6 +125,9 @@ void NaiveConnection::Disconnect() {
   // Closes server side first because latency is higher.
   if (server_socket_handle_->socket()) {
     server_socket_handle_->socket()->Disconnect();
+  } else if (udp_client_) {
+    // A CONNECT still in the pool must not outlive its control connection.
+    server_socket_handle_->ResetAndCloseSocket();
   }
   client_socket_->Disconnect();
 
@@ -171,6 +178,15 @@ int NaiveConnection::DoLoop(int last_io_result) {
       case STATE_CONNECT_SERVER_COMPLETE:
         rv = DoConnectServerComplete(rv);
         break;
+      case STATE_READ_UDP_PREFACE:
+        rv = DoReadUdpPreface();
+        break;
+      case STATE_READ_UDP_PREFACE_COMPLETE:
+        rv = DoReadUdpPrefaceComplete(rv);
+        break;
+      case STATE_REPLY_UDP_COMPLETE:
+        rv = DoReplyUdpComplete(rv);
+        break;
       default:
         rv = ERR_UNEXPECTED;
         break;
@@ -192,6 +208,24 @@ int NaiveConnection::DoConnectClientComplete(int result) {
 
   sockets_[kClient] = std::make_unique<NaivePaddingSocket>(
       client_socket_.get(), *negotiated_client_padding_, kClient);
+
+  if (protocol_ == ClientProtocol::kSocks5) {
+    auto* socks = static_cast<Socks5ServerSocket*>(client_socket_.get());
+    if (socks->is_udp_associate()) {
+      udp_client_ = socks;
+      int rv = socks->WatchUdpControl(
+          base::BindOnce(&NaiveConnection::OnUdpControlClosed,
+                         weak_ptr_factory_.GetWeakPtr()));
+      if (rv != ERR_IO_PENDING) {
+        return rv < 0 ? rv : ERR_CONNECTION_CLOSED;
+      }
+      // Start reading datagrams only after the plugin confirms this tunnel.
+      early_pull_result_ = 0;
+      last_write_time_[kClient] = time_func_();
+      next_state_ = STATE_CONNECT_SERVER;
+      return OK;
+    }
+  }
 
   // For proxy client sockets, padding support detection is finished after the
   // first server response which means there will be one missed early pull. For
@@ -224,7 +258,8 @@ int NaiveConnection::DoConnectServer() {
   if (protocol_ == ClientProtocol::kSocks5) {
     const auto* socket =
         static_cast<const Socks5ServerSocket*>(client_socket_.get());
-    origin = socket->request_endpoint();
+    origin = udp_client_ ? HostPortPair(kUdpTunnelHost, 443)
+                         : socket->request_endpoint();
   } else if (protocol_ == ClientProtocol::kHttp) {
     const auto* socket =
         static_cast<const HttpProxyServerSocket*>(client_socket_.get());
@@ -297,7 +332,7 @@ int NaiveConnection::DoConnectServer() {
 
 int NaiveConnection::DoConnectServerComplete(int result) {
   if (result < 0) {
-    return result;
+    return udp_client_ ? ReplyUdpAssociate(result) : result;
   }
 
   std::optional<PaddingType> server_padding_type = GetServerPaddingType();
@@ -306,9 +341,62 @@ int NaiveConnection::DoConnectServerComplete(int result) {
   sockets_[kServer] = std::make_unique<NaivePaddingSocket>(
       server_socket_handle_->socket(), *server_padding_type, kServer);
 
+  if (udp_client_) {
+    udp_preface_ = base::MakeRefCounted<GrowableIOBuffer>();
+    udp_preface_->SetCapacity(kUdpTunnelPreface.size());
+    next_state_ = STATE_READ_UDP_PREFACE;
+    return OK;
+  }
+
   full_duplex_ = true;
   next_state_ = STATE_NONE;
   return OK;
+}
+
+int NaiveConnection::DoReadUdpPreface() {
+  next_state_ = STATE_READ_UDP_PREFACE_COMPLETE;
+  return sockets_[kServer]->Read(
+      udp_preface_.get(), udp_preface_->RemainingCapacity(), io_callback_);
+}
+
+int NaiveConnection::DoReadUdpPrefaceComplete(int result) {
+  if (result <= 0) {
+    return ReplyUdpAssociate(result < 0 ? result : ERR_CONNECTION_CLOSED);
+  }
+  udp_preface_->DidConsume(result);
+  if (udp_preface_->RemainingCapacity() != 0) {
+    next_state_ = STATE_READ_UDP_PREFACE;
+    return OK;
+  }
+  const bool valid =
+      udp_preface_->everything() == base::as_byte_span(kUdpTunnelPreface);
+  udp_preface_.reset();
+  return ReplyUdpAssociate(valid ? OK : ERR_INVALID_RESPONSE);
+}
+
+int NaiveConnection::ReplyUdpAssociate(int result) {
+  errors_[kServer] = result;
+  next_state_ = STATE_REPLY_UDP_COMPLETE;
+  return udp_client_->CompleteUdpAssociate(result == OK, io_callback_);
+}
+
+int NaiveConnection::DoReplyUdpComplete(int result) {
+  if (errors_[kServer] < 0 || result < 0) {
+    return errors_[kServer] < 0 ? errors_[kServer] : result;
+  }
+  full_duplex_ = true;
+  return OK;
+}
+
+void NaiveConnection::OnUdpControlClosed(int result) {
+  // RFC 1928 ties the UDP association to the lifetime of this TCP connection,
+  // including when the upstream CONNECT or its service preface is pending.
+  errors_[kClient] = result < 0 ? result : ERR_CONNECTION_CLOSED;
+  auto connecting = std::move(connect_callback_);
+  Disconnect();
+  if (connecting) {
+    std::move(connecting).Run(errors_[kClient]);
+  }
 }
 
 int NaiveConnection::Run(CompletionOnceCallback callback) {

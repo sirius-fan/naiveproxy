@@ -19,6 +19,7 @@
 #include "net/base/sys_addrinfo.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
+#include "net/tools/naive/socks5_udp_association.h"
 
 namespace net {
 
@@ -40,6 +41,7 @@ static constexpr uint8_t kSubnegotiationVersion = '\x01';
 static constexpr uint8_t kAuthStatusSuccess = '\x00';
 static constexpr uint8_t kAuthStatusFailure = '\xff';
 static constexpr uint8_t kReplySuccess = '\x00';
+static constexpr uint8_t kReplyGeneralFailure = '\x01';
 static constexpr uint8_t kReplyCommandNotSupported = '\x07';
 
 static_assert(sizeof(struct in_addr) == 4, "incorrect system size of IPv4");
@@ -49,6 +51,7 @@ Socks5ServerSocket::Socks5ServerSocket(
     std::unique_ptr<StreamSocket> transport_socket,
     const std::string& user,
     const std::string& pass,
+    bool enable_udp,
     const NetworkTrafficAnnotationTag& traffic_annotation)
     : transport_(std::move(transport_socket)),
       next_state_(STATE_NONE),
@@ -57,6 +60,7 @@ Socks5ServerSocket::Socks5ServerSocket(
       was_ever_used_(false),
       user_(user),
       pass_(pass),
+      enable_udp_(enable_udp),
       net_log_(transport_->NetLog()),
       traffic_annotation_(traffic_annotation) {
   io_callback_ = base::BindRepeating(&Socks5ServerSocket::OnIOComplete,
@@ -77,15 +81,27 @@ int Socks5ServerSocket::Connect(CompletionOnceCallback callback) {
   DCHECK(!user_callback_);
 
   // If already connected, then just return OK.
-  if (completed_handshake_) {
+  if (completed_handshake_ || is_udp_associate()) {
     return OK;
   }
 
-  net_log_.BeginEvent(NetLogEventType::SOCKS5_CONNECT);
-
-  next_state_ = STATE_GREET_READ;
   buffer_.clear();
+  return StartHandshake(STATE_GREET_READ, std::move(callback));
+}
 
+int Socks5ServerSocket::CompleteUdpAssociate(bool success,
+                                             CompletionOnceCallback callback) {
+  DCHECK(is_udp_associate());
+  DCHECK(!completed_handshake_);
+  DCHECK(!user_callback_);
+  reply_ = success ? kReplySuccess : kReplyGeneralFailure;
+  return StartHandshake(STATE_HANDSHAKE_WRITE, std::move(callback));
+}
+
+int Socks5ServerSocket::StartHandshake(State state,
+                                       CompletionOnceCallback callback) {
+  net_log_.BeginEvent(NetLogEventType::SOCKS5_CONNECT);
+  next_state_ = state;
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING) {
     user_callback_ = std::move(callback);
@@ -95,9 +111,16 @@ int Socks5ServerSocket::Connect(CompletionOnceCallback callback) {
   return rv;
 }
 
+int Socks5ServerSocket::WatchUdpControl(CompletionOnceCallback callback) {
+  DCHECK(is_udp_associate());
+  auto control_byte = base::MakeRefCounted<IOBufferWithSize>(1);
+  return transport_->Read(control_byte.get(), 1, std::move(callback));
+}
+
 void Socks5ServerSocket::Disconnect() {
   completed_handshake_ = false;
   transport_->Disconnect();
+  udp_association_.reset();
 
   // Reset other states to make sure they aren't mistakenly used later.
   // These are the states initialized by Connect().
@@ -153,10 +176,12 @@ int Socks5ServerSocket::Read(IOBuffer* buf,
   DCHECK(!user_callback_);
   DCHECK(callback);
 
-  int rv = transport_->Read(
-      buf, buf_len,
+  auto on_read =
       base::BindOnce(&Socks5ServerSocket::OnReadWriteComplete,
-                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
+                     weak_ptr_factory_.GetWeakPtr(), std::move(callback));
+  int rv = udp_association_
+               ? udp_association_->Read(buf, buf_len, std::move(on_read))
+               : transport_->Read(buf, buf_len, std::move(on_read));
   if (rv > 0) {
     was_ever_used_ = true;
   }
@@ -175,11 +200,13 @@ int Socks5ServerSocket::Write(
   DCHECK(!user_callback_);
   DCHECK(callback);
 
-  int rv = transport_->Write(
-      buf, buf_len,
+  auto on_write =
       base::BindOnce(&Socks5ServerSocket::OnReadWriteComplete,
-                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)),
-      traffic_annotation);
+                     weak_ptr_factory_.GetWeakPtr(), std::move(callback));
+  int rv = udp_association_
+               ? udp_association_->Write(buf, buf_len, std::move(on_write))
+               : transport_->Write(buf, buf_len, std::move(on_write),
+                                   traffic_annotation);
   if (rv > 0) {
     was_ever_used_ = true;
   }
@@ -541,6 +568,8 @@ int Socks5ServerSocket::DoHandshakeReadComplete(int result) {
       // The proxy replies with success immediately without first connecting
       // to the requested endpoint.
       reply_ = kReplySuccess;
+    } else if (command == kCommandUDPAssociate && enable_udp_) {
+      reply_ = kReplySuccess;
     } else if (command == kCommandBind || command == kCommandUDPAssociate) {
       reply_ = kReplyCommandNotSupported;
     } else {
@@ -597,6 +626,16 @@ int Socks5ServerSocket::DoHandshakeReadComplete(int result) {
       IPEndPoint endpoint(ip_addr, port_host);
       request_endpoint_ = HostPortPair::FromIPEndPoint(endpoint);
     }
+    if (buffer_[1] == kCommandUDPAssociate && reply_ == kReplySuccess) {
+      auto association = std::make_unique<Socks5UdpAssociation>(net_log_);
+      if (association->Bind(*transport_, port_host) == OK) {
+        udp_association_ = std::move(association);
+        buffer_.clear();
+        // NaiveConnection will send the reply after connecting to the relay.
+        return OK;
+      }
+      reply_ = kReplyGeneralFailure;
+    }
     buffer_.clear();
     next_state_ = STATE_HANDSHAKE_WRITE;
     return OK;
@@ -611,16 +650,15 @@ int Socks5ServerSocket::DoHandshakeWrite() {
   next_state_ = STATE_HANDSHAKE_WRITE_COMPLETE;
 
   if (buffer_.empty()) {
-    buffer_ = {
-        // clang-format off
-        kSOCKS5Version,
-        reply_,
-        kSOCKS5Reserved,
-        kEndPointResolvedIPv4,
-        0x00, 0x00, 0x00, 0x00,  // BND.ADDR
-        0x00, 0x00,  // BND.PORT
-        // clang-format on
-    };
+    IPEndPoint bound(IPAddress::IPv4AllZeros(), 0);
+    if (udp_association_ && reply_ == kReplySuccess) {
+      bound = udp_association_->bound_endpoint();
+    }
+    buffer_ = {kSOCKS5Version, reply_, kSOCKS5Reserved,
+               bound.address().IsIPv4() ? kEndPointResolvedIPv4
+                                        : kEndPointResolvedIPv6};
+    base::Extend(buffer_, bound.address().bytes());
+    base::Extend(buffer_, base::U16ToBigEndian(bound.port()));
     bytes_sent_ = 0;
   }
 

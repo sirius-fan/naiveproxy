@@ -206,9 +206,14 @@ int NaiveProxy::DoConnect() {
 
   std::unique_ptr<StreamSocket> socket;
   if (protocol_ == ClientProtocol::kSocks5) {
-    socket = std::make_unique<Socks5ServerSocket>(std::move(accepted_socket_),
-                                                  listen_user_, listen_pass_,
-                                                  traffic_annotation_);
+    const bool enable_udp =
+        proxy_info_.proxy_list().size() == 1 && !proxy_info_.is_direct() &&
+        !proxy_info_.AnyProxyInChain([](const ProxyServer& proxy) {
+          return !proxy.is_secure_http_like();
+        });
+    socket = std::make_unique<Socks5ServerSocket>(
+        std::move(accepted_socket_), listen_user_, listen_pass_, enable_udp,
+        traffic_annotation_);
   } else if (protocol_ == ClientProtocol::kHttp) {
     socket = std::make_unique<HttpProxyServerSocket>(
         std::move(accepted_socket_), listen_user_, listen_pass_,

@@ -26,14 +26,15 @@
 
 namespace net {
 struct NetworkTrafficAnnotationTag;
+class Socks5UdpAssociation;
 
 // This StreamSocket is used to setup a SOCKSv5 handshake with a socks client.
-// Currently no SOCKSv5 authentication is supported.
 class Socks5ServerSocket : public StreamSocket {
  public:
   Socks5ServerSocket(std::unique_ptr<StreamSocket> transport_socket,
                      const std::string& user,
                      const std::string& pass,
+                     bool enable_udp,
                      const NetworkTrafficAnnotationTag& traffic_annotation);
 
   // On destruction Disconnect() is called.
@@ -43,6 +44,11 @@ class Socks5ServerSocket : public StreamSocket {
   Socks5ServerSocket& operator=(const Socks5ServerSocket&) = delete;
 
   const HostPortPair& request_endpoint() const;
+  bool is_udp_associate() const { return udp_association_ != nullptr; }
+  // A UDP request's Connect() completes once the relay is bound. Its SOCKS
+  // reply waits for the upstream relay to acknowledge the association.
+  int CompleteUdpAssociate(bool success, CompletionOnceCallback callback);
+  int WatchUdpControl(CompletionOnceCallback callback);
 
   // StreamSocket implementation.
 
@@ -91,7 +97,7 @@ class Socks5ServerSocket : public StreamSocket {
   };
 
   // Addressing type that can be specified in requests or responses.
-  enum SocksEndPointAddressType {
+  enum SocksEndPointAddressType : uint8_t {
     kEndPointDomain = 0x03,
     kEndPointResolvedIPv4 = 0x01,
     kEndPointResolvedIPv6 = 0x04,
@@ -101,6 +107,7 @@ class Socks5ServerSocket : public StreamSocket {
   void OnIOComplete(int result);
   void OnReadWriteComplete(CompletionOnceCallback callback, int result);
 
+  int StartHandshake(State state, CompletionOnceCallback callback);
   int DoLoop(int last_io_result);
   int DoGreetRead();
   int DoGreetReadComplete(int result);
@@ -150,11 +157,13 @@ class Socks5ServerSocket : public StreamSocket {
 
   std::string user_;
   std::string pass_;
+  const bool enable_udp_;
   uint8_t auth_method_;
   uint8_t auth_status_;
   uint8_t reply_;
 
   HostPortPair request_endpoint_;
+  std::unique_ptr<Socks5UdpAssociation> udp_association_;
 
   NetLogWithSource net_log_;
 
