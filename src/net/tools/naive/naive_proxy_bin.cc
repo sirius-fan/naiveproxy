@@ -17,6 +17,7 @@
 #include "base/containers/extend.h"
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/json/json_file_value_serializer.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -81,6 +82,11 @@
 #include "url/scheme_host_port.h"
 #include "url/url_util.h"
 
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#include <commdlg.h>
+#endif
+
 #if BUILDFLAG(IS_APPLE)
 #include "base/allocator/early_zone_registration_apple.h"
 #include "base/apple/scoped_nsautorelease_pool.h"
@@ -99,6 +105,33 @@
 #endif  // BUILDFLAG(IS_MAC)
 
 namespace {
+
+#if BUILDFLAG(IS_WIN)
+// Explorer creates a private console that closes as soon as the process exits.
+bool HasPrivateConsole() {
+  DWORD processes[2];
+  DWORD mode;
+  return GetConsoleProcessList(processes, 2) == 1 &&
+         GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) &&
+         GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode);
+}
+
+base::FilePath SelectConfigFile() {
+  std::wstring path(32768, L'\0');
+  OPENFILENAMEW dialog = {};
+  dialog.lStructSize = sizeof(dialog);
+  dialog.lpstrTitle = L"NaiveProxy - Select a JSON configuration";
+  dialog.lpstrFilter = L"JSON (*.json)\0*.json\0";
+  dialog.lpstrFile = path.data();
+  dialog.nMaxFile = static_cast<DWORD>(path.size());
+  dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                 OFN_EXPLORER | OFN_HIDEREADONLY;
+  if (!GetOpenFileNameW(&dialog)) {
+    return {};
+  }
+  return base::FilePath(path.c_str());
+}
+#endif
 
 constexpr int kListenBackLog = 512;
 constexpr int kDefaultMaxSocketsPerPool = 256;
@@ -329,7 +362,7 @@ std::unique_ptr<URLRequestContext> BuildURLRequestContext(
 }  // namespace
 }  // namespace net
 
-int main(int argc, char* argv[]) {
+static int RunNaive(int argc, char* argv[]) {
   // chrome/app/chrome_exe_main_mac.cc: main()
 #if BUILDFLAG(IS_APPLE)
   partition_alloc::EarlyMallocZoneRegistration();
@@ -433,6 +466,25 @@ int main(int argc, char* argv[]) {
       config_file = base::FilePath(args[0]);
     } else {
       config_file = base::FilePath::FromUTF8Unsafe("config.json");
+#if BUILDFLAG(IS_WIN)
+      if (HasPrivateConsole() &&
+          GetFileAttributesW(config_file.value().c_str()) == INVALID_FILE_ATTRIBUTES &&
+          GetLastError() == ERROR_FILE_NOT_FOUND) {
+        config_file = SelectConfigFile();
+        if (config_file.empty()) {
+          const DWORD error = CommDlgExtendedError();
+          if (!error) {
+            return EXIT_SUCCESS;
+          }
+          std::cerr << "Cannot open configuration dialog: " << error << std::endl;
+          return EXIT_FAILURE;
+        }
+        if (!base::SetCurrentDirectory(config_file.DirName())) {
+          std::cerr << "Cannot open directory for " << config_file << std::endl;
+          return EXIT_FAILURE;
+        }
+      }
+#endif
     }
     JSONFileValueDeserializer reader(config_file);
     int error_code;
@@ -483,7 +535,11 @@ int main(int argc, char* argv[]) {
   if (!config.Parse(config_dict)) {
     return EXIT_FAILURE;
   }
-  CHECK(logging::InitLogging(config.log));
+  if (!logging::InitLogging(config.log)) {
+    std::cerr << "Cannot initialize logging. Check the log file path and permissions."
+              << std::endl;
+    return EXIT_FAILURE;
+  }
 
   if (!config.ssl_key_log_file.empty()) {
     net::SSLClientSocket::SetSSLKeyLogger(
@@ -551,6 +607,12 @@ int main(int argc, char* argv[]) {
     }
     LOG(INFO) << "Listening on " << net::ToString(listen_config.protocol)
               << "://" << listen_config.addr << ":" << listen_config.port;
+#if BUILDFLAG(IS_WIN)
+    if (config.log.logging_dest == logging::LOG_NONE && HasPrivateConsole()) {
+      std::cerr << "Listening on " << listen_config.addr << ":"
+                << listen_config.port << " (Ctrl+C to stop)" << std::endl;
+    }
+#endif
 
     if (resolver == nullptr &&
         listen_config.protocol == net::ClientProtocol::kRedir) {
@@ -600,4 +662,15 @@ int main(int argc, char* argv[]) {
   base::RunLoop().Run();
 
   return EXIT_SUCCESS;
+}
+
+int main(int argc, char* argv[]) {
+  const int result = RunNaive(argc, argv);
+#if BUILDFLAG(IS_WIN)
+  if (result != EXIT_SUCCESS && HasPrivateConsole()) {
+    std::cerr << "Press Enter to close." << std::endl;
+    std::cin.get();
+  }
+#endif
+  return result;
 }

@@ -2107,4 +2107,7 @@ executable("naive") {
   if (is_apple) {
     deps += [ "//base/allocator:early_zone_registration_apple" ]
   }
+  if (is_win) {
+    libs = [ "comdlg32.lib" ]
+  }
 }
